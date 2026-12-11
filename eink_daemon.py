@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import importlib
 import json
 import logging
@@ -25,6 +26,8 @@ except ModuleNotFoundError:
     if str(PY_MODULES) not in sys.path:
         sys.path.insert(0, str(PY_MODULES))
     from aiohttp import WSMsgType, web
+
+import daemon_auth
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -103,6 +106,29 @@ CONTROL_STATE_MUTATION_METHODS = frozenset(
     }
 )
 
+# Free-form payloads are rendered on the panel and kept in memory; cap them.
+MAX_FREEFORM_RPC_BYTES = 64 * 1024
+FREEFORM_RPC_METHODS = frozenset({"set_agent_status", "set_module_data", "save_settings"})
+MODULE_DATA_KEYS = frozenset(f"P{index}" for index in range(10))
+UNAUTHENTICATED_PATHS = frozenset({"/v1/health"})
+
+
+def validate_rpc_payload(method: str, args: list, kwargs: dict) -> None:
+    """Reject oversized or malformed free-form RPC payloads before dispatch."""
+    if method not in FREEFORM_RPC_METHODS:
+        return
+    try:
+        encoded = json.dumps([args, kwargs], ensure_ascii=False)
+    except (TypeError, ValueError) as error:
+        raise ValueError("RPC payload is not JSON serializable") from error
+    if len(encoded.encode("utf-8")) > MAX_FREEFORM_RPC_BYTES:
+        raise ValueError("RPC payload is too large")
+    if method == "set_module_data":
+        module = args[0] if args else kwargs.get("module")
+        data = args[1] if len(args) > 1 else kwargs.get("data")
+        if str(module) not in MODULE_DATA_KEYS or not isinstance(data, dict):
+            raise ValueError("Unsupported module data")
+
 
 class EventHub:
     def __init__(self) -> None:
@@ -135,6 +161,8 @@ class EventHub:
 EVENT_HUB_KEY = web.AppKey("event_hub", EventHub)
 SETTINGS_DIR_KEY = web.AppKey("settings_dir", Path)
 STATE_KEY = web.AppKey("state", dict)
+AUTH_TOKEN_KEY = web.AppKey("auth_token", str)
+ALLOWED_HOSTS_KEY = web.AppKey("allowed_hosts", frozenset)
 
 
 class DeckyLoggerAdapter:
@@ -192,8 +220,6 @@ async def health_handler(request: web.Request) -> web.Response:
             "service": SERVICE_NAME,
             "version": SERVICE_VERSION,
             "ready": bool(app[STATE_KEY]["ready"]),
-            "pid": os.getpid(),
-            "settings_dir": str(app[SETTINGS_DIR_KEY]),
         }
     )
 
@@ -224,10 +250,13 @@ async def rpc_handler(request: web.Request) -> web.Response:
         )
     try:
         body = await request.json() if request.can_read_body else {}
+        if not isinstance(body, dict):
+            raise ValueError("RPC body must be a JSON object")
         args = body.get("args", [])
         kwargs = body.get("kwargs", {})
         if not isinstance(args, list) or not isinstance(kwargs, dict):
             raise ValueError("RPC args must be a list and kwargs must be an object")
+        validate_rpc_payload(method, args, kwargs)
         if method == "get_control_state":
             result = await get_control_state_snapshot(request.app)
         else:
@@ -240,16 +269,45 @@ async def rpc_handler(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(error)}, status=400)
     except Exception as error:
         LOGGER.exception("RPC %s failed", method)
+        # Details (paths, internals) stay in the journal, not in the response.
         return web.json_response(
-            {"ok": False, "error": f"{type(error).__name__}: {error}"}, status=500
+            {"ok": False, "error": f"RPC {method} failed ({type(error).__name__})"}, status=500
         )
 
 
+def _reject(status: int, message: str) -> web.Response:
+    return web.json_response({"ok": False, "error": message}, status=status)
+
+
 @web.middleware
-async def local_rpc_only_middleware(request: web.Request, handler):
-    # Daemon is loopback-only; reject anything that is not localhost.
+async def local_security_middleware(request: web.Request, handler):
+    """Gate every request: loopback peer, exact Host, no browser Origin, token.
+
+    * Peer IP check alone is not enough: browsers and DNS-rebinding pages also
+      connect from 127.0.0.1.
+    * Host allowlist defeats DNS rebinding (the browser sends the attacker's
+      hostname).
+    * Official clients are Python (aiohttp/urllib) and never send ``Origin``;
+      every cross-site browser POST and WebSocket handshake does.
+    * The per-start token (``daemon_auth``) authenticates the caller, and the
+      custom header forces a CORS preflight that is never granted.
+    """
     if request.remote not in (None, "127.0.0.1", "::1"):
-        return web.json_response({"ok": False, "error": "Local-only EInk RPC"}, status=403)
+        return _reject(403, "Local-only EInk RPC")
+    host = (request.headers.get("Host") or "").strip().lower()
+    if host not in request.app[ALLOWED_HOSTS_KEY]:
+        return _reject(403, "Invalid Host header")
+    if "Origin" in request.headers:
+        return _reject(403, "Browser origins are not allowed")
+    if request.path not in UNAUTHENTICATED_PATHS:
+        expected = request.app[AUTH_TOKEN_KEY]
+        supplied = request.headers.get(daemon_auth.TOKEN_HEADER, "")
+        if not expected or not hmac.compare_digest(
+            supplied.encode("utf-8", "ignore"), expected.encode("utf-8")
+        ):
+            return _reject(401, "Missing or invalid EInk daemon token")
+    if request.path.startswith("/v1/rpc/") and request.content_type != "application/json":
+        return _reject(415, "RPC requests must use application/json")
     return await handler(request)
 
 
@@ -282,10 +340,21 @@ async def events_handler(request: web.Request) -> web.WebSocketResponse:
     return socket
 
 
-def create_app(core: Any = None, settings_dir: Optional[Path] = None) -> web.Application:
-    app = web.Application(client_max_size=2 * 1024 * 1024, middlewares=[local_rpc_only_middleware])
+def create_app(
+    core: Any = None,
+    settings_dir: Optional[Path] = None,
+    *,
+    port: int = DEFAULT_PORT,
+    token: Optional[str] = None,
+) -> web.Application:
+    app = web.Application(
+        client_max_size=2 * 1024 * 1024, middlewares=[local_security_middleware]
+    )
     app[EVENT_HUB_KEY] = EventHub()
     app[SETTINGS_DIR_KEY] = settings_dir or resolve_settings_dir()
+    # A new token on every start: clients re-read the file after a 401.
+    app[AUTH_TOKEN_KEY] = token or daemon_auth.write_new_token(app[SETTINGS_DIR_KEY])
+    app[ALLOWED_HOSTS_KEY] = daemon_auth.allowed_host_headers(port)
     app[STATE_KEY] = {
         "core": core,
         "ready": False,
@@ -316,7 +385,7 @@ def main() -> int:
     if host != DEFAULT_HOST:
         raise SystemExit("EInk daemon host must be 127.0.0.1 (local ingest / LAN bind removed)")
     web.run_app(
-        create_app(),
+        create_app(port=args.port),
         host=host,
         port=args.port,
         handle_signals=True,

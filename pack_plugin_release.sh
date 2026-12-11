@@ -23,6 +23,7 @@ INCLUDE=(
   plugin.json
   agent_status.py
   ble_lease.py
+  daemon_auth.py
   daemon_client.py
   desktop_app.py
   desktop_app_launcher.sh

@@ -16,3 +16,17 @@ If Private vulnerability reporting is unavailable to you, contact JSAUX through 
 ## Scope notes
 
 This repository is the **host App** only. Chip firmware and OTA flashing are not shipped here; see [PROPRIETARY.md](./PROPRIETARY.md).
+
+## Local daemon API
+
+The daemon listens on `127.0.0.1:39062` only and requires authorization:
+
+- Every request except `GET /v1/health` must send the header `X-JSAUX-EINK-Token`
+  with the contents of `~/homebrew/settings/jsaux-eink-display/daemon.token`
+  (file mode `0600`). The token is regenerated each time the daemon starts.
+- The `Host` header must be `127.0.0.1:39062`, `localhost:39062` or `[::1]:39062`.
+- Requests carrying an `Origin` header (i.e. from web pages) are rejected.
+- RPC bodies must be `application/json`.
+
+Local scripts that call the API must read the token file and retry once after an
+HTTP 401 (daemon restart).
