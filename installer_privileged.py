@@ -9,6 +9,7 @@ import os
 import pwd
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -196,24 +197,75 @@ class Transaction:
             current = current.parent
         for directory in reversed(missing):
             directory.mkdir()
-            os.chown(directory, self.uid, self.gid)
+            os.chown(directory, self.uid, self.gid, follow_symlinks=False)
 
     def chown_tree(self, root):
         root = Path(root)
-        if not root.exists():
+        if not root.exists() or root.is_symlink():
             return
-        for item in [root, *root.rglob("*")]:
+        # os.walk does not descend into symlinked directories.
+        for current, dirs, files in os.walk(root):
+            for name in [*dirs, *files, None]:
+                item = Path(current) / name if name else Path(current)
+                try:
+                    os.chown(item, self.uid, self.gid, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+
+    def _open_user_dir(self, directory):
+        """Open a directory and prove (race-free) that it is inside the user home."""
+        directory = Path(directory)
+        self.user_dir(directory)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            real = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            owner = os.fstat(fd).st_uid
+            if not real.is_relative_to(self.home) or owner not in (self.uid, 0):
+                raise RuntimeError(f"Refusing to write through an unsafe directory: {directory}")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def write_user_bytes(self, path, data, mode=0o644):
+        """Atomically write a user-owned file without following symlinks."""
+        path = Path(path)
+        dfd = self._open_user_dir(path.parent)
+        temporary = f".{path.name}.{os.getpid()}.tmp"
+        try:
             try:
-                os.chown(item, self.uid, self.gid, follow_symlinks=False)
+                os.unlink(temporary, dir_fd=dfd)
             except FileNotFoundError:
                 pass
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = os.open(temporary, flags, 0o600, dir_fd=dfd)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fchown(handle.fileno(), self.uid, self.gid)
+                os.fchmod(handle.fileno(), mode)
+            # rename() replaces a symlink at the destination instead of following it.
+            os.replace(temporary, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+        finally:
+            os.close(dfd)
 
     def write_user_file(self, path, content, mode=0o644):
-        path = Path(path)
-        self.user_dir(path.parent)
-        path.write_text(content, encoding="utf-8")
-        os.chown(path, self.uid, self.gid)
-        path.chmod(mode)
+        self.write_user_bytes(path, content.encode("utf-8"), mode)
+
+    @staticmethod
+    def read_regular_file(path):
+        """Read a file only if it is a regular file (never through a symlink)."""
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise OSError(f"Not a regular file: {path}")
+            return handle.read()
 
     def install_user_integration(self):
         # Create user-owned services and desktop entries without child sudo calls.
@@ -238,20 +290,30 @@ class Transaction:
 
         # Preserve settings made by the older package, including the legacy
         # capitalized directory used by pre-V1.1.2 installations.
-        if not settings.exists() and legacy_settings.is_dir():
-            shutil.copytree(legacy_settings, settings)
+        if not settings.exists() and legacy_settings.is_dir() and not legacy_settings.is_symlink():
+            # symlinks=True: never read files through user-controlled links as root.
+            shutil.copytree(legacy_settings, settings, symlinks=True)
             self.chown_tree(settings)
             config = settings / "settings.json"
-            if config.is_file():
-                try:
-                    text = config.read_text(encoding="utf-8")
-                    text = text.replace(str(legacy_settings), str(settings))
-                    config.write_text(text, encoding="utf-8")
-                    os.chown(config, self.uid, self.gid)
-                except (OSError, UnicodeError):
-                    pass
-        settings.mkdir(parents=True, exist_ok=True)
+            try:
+                text = self.read_regular_file(config).decode("utf-8")
+                text = text.replace(str(legacy_settings), str(settings))
+                self.write_user_file(config, text, 0o600)
+            except (OSError, UnicodeError, RuntimeError):
+                pass
+        self.user_dir(settings)
         self.chown_tree(settings)
+        # The settings directory holds the daemon API token: keep it private.
+        # (The daemon also tightens it on startup; failure here is not fatal.)
+        try:
+            settings_fd = self._open_user_dir(settings)
+        except (OSError, RuntimeError) as error:
+            print(f"Settings directory permissions unchanged: {error}", flush=True)
+        else:
+            try:
+                os.fchmod(settings_fd, 0o700)
+            finally:
+                os.close(settings_fd)
 
         # Migrate and remove the obsolete monoink service before enabling the
         # single canonical daemon. This is deliberately done in this root
@@ -271,11 +333,9 @@ class Transaction:
         if not launcher.is_file() or not entry.is_file():
             raise RuntimeError("Desktop integration files are missing.")
         if source_icon.is_file():
-            shutil.copy2(source_icon, icon_dir / "jsaux-eink.svg")
-            os.chown(icon_dir / "jsaux-eink.svg", self.uid, self.gid)
+            self.write_user_bytes(icon_dir / "jsaux-eink.svg", source_icon.read_bytes())
         if source_png.is_file():
-            shutil.copy2(source_png, png_icon_dir / "jsaux-eink.png")
-            os.chown(png_icon_dir / "jsaux-eink.png", self.uid, self.gid)
+            self.write_user_bytes(png_icon_dir / "jsaux-eink.png", source_png.read_bytes())
 
         app_file = applications / "jsaux-eink.desktop"
         uninstall_file = applications / "jsaux-eink-uninstall.desktop"
@@ -308,9 +368,10 @@ X-AppVersion=V1.2
 """
         self.write_user_file(app_file, app_text, 0o755)
         self.write_user_file(uninstall_file, uninstall_text, 0o755)
-        desktop_shortcut.write_text(app_text, encoding="utf-8")
-        os.chown(desktop_shortcut, self.uid, self.gid)
-        desktop_shortcut.chmod(0o755)
+        try:
+            self.write_user_file(desktop_shortcut, app_text, 0o755)
+        except RuntimeError as error:
+            print(f"Desktop shortcut skipped: {error}", flush=True)
         # Remove stale names created by older package versions.
         for stale in (
             applications / "jsaux-eink-desktop.desktop",
@@ -332,7 +393,10 @@ X-AppVersion=V1.2
         shutil.copytree(self.payload, self.stage)
         if self.overlay:
             shutil.copytree(
-                self.overlay / "py_modules", self.stage / "py_modules", dirs_exist_ok=True
+                self.overlay / "py_modules",
+                self.stage / "py_modules",
+                dirs_exist_ok=True,
+                symlinks=True,
             )
         # Keep the single-auth entry and root worker with the installed plugin;
         # future desktop uninstallers therefore use the same transaction.
@@ -340,10 +404,14 @@ X-AppVersion=V1.2
         package_worker = Path(__file__).resolve()
         shutil.copy2(package_entry, self.stage / "installer_entry.sh")
         shutil.copy2(package_worker, self.stage / "installer_privileged.py")
-        for p in [self.stage, *self.stage.rglob("*")]:
-            os.chown(p, self.uid, self.gid)
-            if p.is_file() and (p.suffix == ".sh" or p.name == "installer_privileged.py"):
-                p.chmod(0o755)
+        # Set modes while root still owns the tree, then hand it over without
+        # following any symbolic link.
+        for current, dirs, files in os.walk(self.stage):
+            for name in files:
+                p = Path(current) / name
+                if not p.is_symlink() and (p.suffix == ".sh" or p.name == "installer_privileged.py"):
+                    p.chmod(0o755)
+        self.chown_tree(self.stage)
         self.snapshot()
         self.stop()
         self.backup.parent.mkdir(parents=True, exist_ok=True)

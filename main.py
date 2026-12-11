@@ -4253,6 +4253,25 @@ CUSTOM_LIBRARY_SETTING_KEYS = {
     "module_switch_enabled",
 }
 
+# Daemon-owned state that the generic save_settings RPC must never overwrite;
+# dedicated RPCs (connect, import, scan, ...) manage these.
+SAVE_SETTINGS_INTERNAL_KEYS = frozenset(
+    {
+        "custom_asset_paths",
+        "custom_asset_sources",
+        "device_candidates",
+        "device_address",
+        "desktop_last_device_address",
+        "connection_enabled",
+        "display_battery_percent",
+        "game_time_last_app_id",
+        "game_time_last_name",
+        "game_time_last_poster_path",
+        "game_time_last_session_min",
+        "game_time_last_total_minutes",
+    }
+)
+
 
 def _clamp_photo_frame_interval_minutes(value: object) -> int:
     try:
@@ -4312,6 +4331,89 @@ def _resolve_existing_path_case_insensitive(path: str) -> Optional[Path]:
         return current.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
+
+
+# Paths arriving over the local RPC API must stay inside places a user would
+# reasonably keep pictures: home, removable media (SteamOS mounts SD cards and
+# USB drives under /run/media) and the plugin's own settings/asset directory.
+USER_PATH_EXTRA_ROOTS = ("/run/media", "/media", "/mnt")
+SENSITIVE_HOME_SUBPATHS = (
+    ".ssh",
+    ".gnupg",
+    ".pki",
+    ".password-store",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".mozilla",
+    ".local/share/keyrings",
+    ".config/chromium",
+    ".config/google-chrome",
+)
+
+
+def _allowed_user_path_roots() -> list[tuple[Path, bool]]:
+    """Return (resolved root, is_home) pairs; never treats "/" as a root."""
+    roots: list[tuple[Path, bool]] = []
+    candidates = [(Path.home(), True)]
+    candidates += [(Path(item), False) for item in USER_PATH_EXTRA_ROOTS]
+    settings_dir = str(getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", "") or "")
+    if settings_dir:
+        candidates.append((Path(settings_dir), False))
+    for root, is_home in candidates:
+        try:
+            resolved = root.expanduser().resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved == Path(resolved.anchor):
+            continue
+        roots.append((resolved, is_home))
+    return roots
+
+
+def _is_allowed_user_path(path: Path) -> bool:
+    for root, is_home in _allowed_user_path_roots():
+        try:
+            relative = path.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if is_home and any(
+            relative == item or relative.startswith(item + "/") for item in SENSITIVE_HOME_SUBPATHS
+        ):
+            return False
+        return True
+    return False
+
+
+def _validated_user_path(
+    path_value,
+    *,
+    directory: bool = False,
+    suffixes=None,
+    case_insensitive: bool = False,
+) -> Optional[Path]:
+    """Resolve an RPC-supplied path and enforce the user path policy."""
+    if not isinstance(path_value, str):
+        return None
+    text = path_value
+    if not text.strip() or "\x00" in text:
+        return None
+    if case_insensitive:
+        candidate = _resolve_existing_path_case_insensitive(text)
+    else:
+        try:
+            candidate = Path(text).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError):
+            candidate = None
+    if candidate is None or not _is_allowed_user_path(candidate):
+        return None
+    if directory:
+        return candidate if candidate.is_dir() else None
+    if not candidate.is_file():
+        return None
+    if suffixes is not None and candidate.suffix.lower() not in suffixes:
+        return None
+    return candidate
 
 
 def _list_photo_frame_files(folder_path: str, excluded_paths=None) -> list[Path]:
@@ -7920,10 +8022,8 @@ class EInkCore:
         return True
 
     async def set_photo_frame_folder(self, folder_path: str) -> bool:
-        folder = _resolve_existing_path_case_insensitive(folder_path)
+        folder = _validated_user_path(folder_path, directory=True, case_insensitive=True)
         if folder is None:
-            return False
-        if not folder.is_dir():
             return False
         self.settings["photo_frame_folder"] = str(folder)
         self.settings["photo_frame_excluded_paths"] = []
@@ -7943,10 +8043,10 @@ class EInkCore:
 
     async def import_photo_frame_asset(self, source_path: str) -> dict:
         """Import one image selection into the photo-frame library."""
-        source = Path(source_path).expanduser()
-        try:
-            source = source.resolve(strict=True)
-        except (OSError, RuntimeError):
+        source = _validated_user_path(
+            source_path, suffixes=PHOTO_FRAME_IMAGE_EXTENSIONS | {".svg"}
+        )
+        if source is None:
             raise ValueError("Unsupported custom asset")
         suffix = source.suffix.lower()
         if suffix == ".svg":
@@ -7961,7 +8061,7 @@ class EInkCore:
                     stderr=subprocess.PIPE,
                     timeout=30,
                 )
-                imported = await self.import_custom_asset(str(temp_path))
+                imported = self._import_custom_asset_path(temp_path)
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
                 raise ValueError("Unsupported custom asset") from exc
             finally:
@@ -7970,7 +8070,7 @@ class EInkCore:
                 except OSError:
                     pass
         else:
-            imported = await self.import_custom_asset(str(source))
+            imported = self._import_custom_asset_path(source)
 
         destination = Path(str(imported.get("path") or "")).expanduser()
         if not destination.is_file():
@@ -8048,8 +8148,25 @@ class EInkCore:
         await self._emit_custom_file_selected(self.settings["custom_selected_path"])
         return True
 
+    def _is_selectable_image(self, path: str) -> bool:
+        """True for an image allowed by the path policy or already in the library."""
+        if _validated_user_path(path, suffixes=PHOTO_FRAME_IMAGE_EXTENSIONS) is not None:
+            return True
+        if not isinstance(path, str) or not path or "\x00" in path:
+            return False
+        if self._managed_custom_asset_path(path) is not None:
+            return True
+        try:
+            resolved = Path(path).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError):
+            return False
+        return resolved in _list_photo_frame_files(
+            self.settings.get("photo_frame_folder", ""),
+            self.settings.get("photo_frame_excluded_paths", []),
+        )
+
     async def set_custom_selected_path(self, path: str) -> bool:
-        if path and not Path(path).exists():
+        if path and not self._is_selectable_image(path):
             return False
         self._reload_custom_library_settings()
         self.settings["custom_selected_path"] = path or ""
@@ -8129,7 +8246,35 @@ class EInkCore:
         settings["current_display_mode"] = self._get_effective_root_mode()
         return settings
 
+    def _filter_settings_update(self, new_settings) -> dict:
+        """Keep only user-editable settings keys; validate path-valued keys."""
+        if not isinstance(new_settings, dict):
+            raise ValueError("Settings update must be an object")
+        allowed = (
+            set(_default_settings()) | set(DISPLAY_SETTING_KEYS) | {"legacy_mode"}
+        ) - SAVE_SETTINGS_INTERNAL_KEYS
+        filtered = {}
+        dropped = []
+        for key, value in new_settings.items():
+            if key not in allowed:
+                dropped.append(str(key)[:64])
+                continue
+            if key == "photo_frame_folder" and value:
+                folder = _validated_user_path(value, directory=True, case_insensitive=True)
+                if folder is None:
+                    dropped.append(key)
+                    continue
+                value = str(folder)
+            elif key == "custom_selected_path" and value and not self._is_selectable_image(value):
+                dropped.append(key)
+                continue
+            filtered[key] = value
+        if dropped:
+            decky.logger.warning("Ignored settings keys: %s", ", ".join(sorted(dropped)))
+        return filtered
+
     async def save_settings(self, new_settings: dict) -> bool:
+        new_settings = self._filter_settings_update(new_settings)
         preferences = validate_display_update(new_settings, self.settings)
         new_settings = {
             **{
@@ -8436,7 +8581,14 @@ class EInkCore:
         return [self._custom_asset_item(path) for path in existing[:6]]
 
     async def import_custom_asset(self, source_path: str) -> dict:
-        source = Path(source_path).expanduser().resolve(strict=True)
+        source = _validated_user_path(source_path, suffixes=PHOTO_FRAME_IMAGE_EXTENSIONS)
+        if source is None:
+            raise ValueError("Unsupported custom asset")
+        return self._import_custom_asset_path(source)
+
+    def _import_custom_asset_path(self, source: Path) -> dict:
+        """Copy an already validated local image into the managed asset library."""
+        source = Path(source).expanduser().resolve(strict=True)
         if not source.is_file() or source.suffix.lower() not in {
             ".jpg",
             ".jpeg",
@@ -8536,8 +8688,8 @@ class EInkCore:
         if not directory:
             return await self.list_custom_assets()
         IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp"}
-        p = Path(directory)
-        if not p.exists():
+        p = _validated_user_path(directory, directory=True)
+        if p is None:
             return []
         results = []
         try:
@@ -8594,6 +8746,12 @@ class EInkCore:
         return ok
 
     async def send_custom_file(self, path: str, title: str = "") -> bool:
+        if not self._is_selectable_image(path):
+            self._last_error = "Unsupported custom image"
+            decky.logger.warning("Rejected custom image path from RPC")
+            await self._emit_status()
+            return False
+        title = str(title or "")[:256]
         return await self._run_foreground_display_request(
             lambda foreground_request: self._send_custom_file_internal(
                 path,

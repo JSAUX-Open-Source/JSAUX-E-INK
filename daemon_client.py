@@ -17,6 +17,8 @@ except ModuleNotFoundError:
         sys.path.insert(0, str(PY_MODULES))
     import aiohttp
 
+import daemon_auth
+
 
 DEFAULT_HTTP_URL = os.environ.get("JSAUX_EINK_DAEMON_URL", "http://127.0.0.1:39062").rstrip("/")
 DEFAULT_WS_URL = os.environ.get("JSAUX_EINK_DAEMON_WS", "ws://127.0.0.1:39062/v1/events")
@@ -35,9 +37,11 @@ class AsyncDaemonClient:
         self,
         base_url: str = DEFAULT_HTTP_URL,
         ws_url: str = DEFAULT_WS_URL,
+        token_file: Optional[Path] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.ws_url = ws_url
+        self._token_file = Path(token_file) if token_file is not None else None
         self._session: Optional[aiohttp.ClientSession] = None
         self._event_task: Optional[asyncio.Task] = None
         self._closed = False
@@ -48,6 +52,17 @@ class AsyncDaemonClient:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
         return self._session
+
+    def _auth_headers(self, url: str) -> dict[str, str]:
+        """Attach the daemon token, but never send it to a non-loopback URL.
+
+        The token file is re-read on every request so a daemon restart (which
+        rotates the token) is picked up without restarting the client.
+        """
+        if not daemon_auth.is_loopback_url(url):
+            return {}
+        token = daemon_auth.read_token(self._token_file or daemon_auth.token_path())
+        return {daemon_auth.TOKEN_HEADER: token} if token else {}
 
     async def health(self, timeout: float = 3.0) -> dict[str, Any]:
         session = await self._get_session()
@@ -88,13 +103,20 @@ class AsyncDaemonClient:
         **kwargs: Any,
     ) -> Any:
         session = await self._get_session()
+        url = f"{self.base_url}/v1/rpc/{method}"
         try:
-            async with session.post(
-                f"{self.base_url}/v1/rpc/{method}",
-                json={"args": list(args), "kwargs": kwargs},
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as response:
-                payload = await response.json()
+            # One retry on 401 covers the token rotation of a daemon restart.
+            for attempt in range(2):
+                async with session.post(
+                    url,
+                    json={"args": list(args), "kwargs": kwargs},
+                    headers=self._auth_headers(url),
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                ) as response:
+                    payload = await response.json()
+                if response.status != 401 or attempt:
+                    break
+                await asyncio.sleep(0.2)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
             raise DaemonUnavailableError(f"EInk daemon unavailable: {error}") from error
         if response.status != 200 or not payload.get("ok"):
@@ -112,7 +134,11 @@ class AsyncDaemonClient:
         while not self._closed:
             try:
                 session = await self._get_session()
-                async with session.ws_connect(self.ws_url, heartbeat=20.0) as socket:
+                async with session.ws_connect(
+                    self.ws_url,
+                    heartbeat=20.0,
+                    headers=self._auth_headers(self.ws_url),
+                ) as socket:
                     async for message in socket:
                         if message.type == aiohttp.WSMsgType.TEXT:
                             payload = message.json()

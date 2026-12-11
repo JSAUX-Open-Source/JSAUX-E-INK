@@ -9,6 +9,17 @@ Environment=JSAUX_EINK_SETTINGS_DIR=%h/homebrew/settings/jsaux-eink-display
 ExecStart=/usr/bin/env python3 @APP_ROOT@/eink_daemon.py --host 127.0.0.1 --port 39062
 Restart=on-failure
 RestartSec=2
+# Hardening that works in a user unit without extra privileges.
+# Do NOT add PrivateTmp=: the BLE lease files in /tmp are shared with the
+# desktop app and the Decky backend.
+UMask=0077
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+# AF_UNIX: BlueZ/D-Bus, AF_INET*: loopback API + weather, AF_NETLINK: resolver,
+# AF_BLUETOOTH: kept for BLE stacks that open raw sockets.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_BLUETOOTH
 
 [Install]
 WantedBy=default.target
